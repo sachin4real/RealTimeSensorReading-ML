@@ -1,0 +1,229 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <time.h>
+
+// =====================
+// WiFi credentials
+// =====================
+const char* WIFI_SSID = "Sachin4G";
+const char* WIFI_PASSWORD = "i...";
+
+// =====================
+// Backend API URL
+// =====================
+const char* SERVER_URL = "http://192.168.8.100:8000/api/readings";
+
+// =====================
+// Device config
+// =====================
+const char* DEVICE_ID = "ESP32_DEVKIT_V1_01";
+
+// =====================
+// HC-SR04 pins
+// =====================
+#define TRIG_PIN 4
+#define ECHO_PIN 2
+
+// =====================
+// Timing
+// =====================
+unsigned long lastSendTime = 0;
+const unsigned long SEND_INTERVAL = 40000; // 2 minutes = 120000 ms
+
+// =====================
+// Connect WiFi
+// =====================
+void connectWiFi() {
+  Serial.println("==================================");
+  Serial.println("ESP32 starting...");
+  Serial.println("Connecting to WiFi...");
+  Serial.print("SSID: ");
+  Serial.println(WIFI_SSID);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  int retryCount = 0;
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+    retryCount++;
+
+    if (retryCount % 10 == 0) {
+      Serial.println();
+      Serial.println("Still trying to connect to WiFi...");
+    }
+  }
+
+  Serial.println();
+  Serial.println("==================================");
+  Serial.println("WiFi connected successfully");
+  Serial.print("ESP32 IP Address: ");
+  Serial.println(WiFi.localIP());
+  Serial.print("Connected to SSID: ");
+  Serial.println(WiFi.SSID());
+  Serial.print("Signal Strength (RSSI): ");
+  Serial.println(WiFi.RSSI());
+  Serial.println("==================================");
+}
+
+// =====================
+// Setup NTP time
+// =====================
+void setupTime() {
+  Serial.println("Setting up time using NTP...");
+  configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+
+  struct tm timeinfo;
+  int attempts = 0;
+
+  while (!getLocalTime(&timeinfo) && attempts < 10) {
+    Serial.println("Waiting for time sync...");
+    delay(1000);
+    attempts++;
+  }
+
+  if (getLocalTime(&timeinfo)) {
+    Serial.println("Time synchronized successfully");
+  } else {
+    Serial.println("Time sync failed, fallback timestamp will be used");
+  }
+}
+
+// =====================
+// Get ISO timestamp
+// =====================
+String getISOTimestamp() {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo)) {
+    return "2026-03-06T00:00:00";
+  }
+
+  char buffer[30];
+  strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%S", &timeinfo);
+  return String(buffer);
+}
+
+// =====================
+// Read distance from HC-SR04
+// =====================
+float readDistanceCM() {
+  const int samples = 5;
+  float total = 0.0;
+  int validCount = 0;
+
+  for (int i = 0; i < samples; i++) {
+    digitalWrite(TRIG_PIN, LOW);
+    delayMicroseconds(2);
+
+    digitalWrite(TRIG_PIN, HIGH);
+    delayMicroseconds(10);
+
+    digitalWrite(TRIG_PIN, LOW);
+
+    long duration = pulseIn(ECHO_PIN, HIGH, 30000); // 30 ms timeout
+
+    if (duration > 0) {
+      float distance = duration * 0.0343 / 2.0;
+      total += distance;
+      validCount++;
+    }
+
+    delay(60);
+  }
+
+  if (validCount == 0) {
+    return -1.0;
+  }
+
+  return total / validCount;
+}
+
+// =====================
+// Send data to backend
+// =====================
+void sendReading(float distance) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi disconnected. Reconnecting...");
+    connectWiFi();
+  }
+
+  HTTPClient http;
+  http.begin(SERVER_URL);
+  http.addHeader("Content-Type", "application/json");
+
+  String timestamp = getISOTimestamp();
+
+  String jsonPayload = "{";
+  jsonPayload += "\"device_id\":\"" + String(DEVICE_ID) + "\",";
+  jsonPayload += "\"distance_cm\":" + String(distance, 2) + ",";
+  jsonPayload += "\"timestamp\":\"" + timestamp + "\"";
+  jsonPayload += "}";
+
+  Serial.println("----------------------------------");
+  Serial.println("Sending data to backend...");
+  Serial.print("POST URL: ");
+  Serial.println(SERVER_URL);
+  Serial.print("Payload: ");
+  Serial.println(jsonPayload);
+
+  int httpResponseCode = http.POST(jsonPayload);
+
+  Serial.print("HTTP Response Code: ");
+  Serial.println(httpResponseCode);
+
+  if (httpResponseCode > 0) {
+    String response = http.getString();
+    Serial.println("Server Response:");
+    Serial.println(response);
+  } else {
+    Serial.println("HTTP POST failed");
+  }
+
+  Serial.println("----------------------------------");
+  http.end();
+}
+
+// =====================
+// Setup
+// =====================
+void setup() {
+  Serial.begin(19200);
+  delay(1000);
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  connectWiFi();
+  setupTime();
+
+  Serial.println("System ready");
+  Serial.println("First reading will be sent in 2 minutes");
+}
+
+// =====================
+// Main loop
+// =====================
+void loop() {
+  unsigned long currentMillis = millis();
+
+  if (currentMillis - lastSendTime >= SEND_INTERVAL) {
+    lastSendTime = currentMillis;
+
+    Serial.println();
+    Serial.println("Reading sensor...");
+
+    float distance = readDistanceCM();
+
+    if (distance < 0) {
+      Serial.println("Failed to read from HC-SR04 sensor");
+    } else {
+      Serial.print("Distance: ");
+      Serial.print(distance);
+      Serial.println(" cm");
+
+      sendReading(distance);
+    }
+  }
+}
